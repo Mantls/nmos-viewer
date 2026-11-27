@@ -26,6 +26,8 @@ pub struct Settings {
     pub refresh_s: f32,
     pub auto_discover: bool,
     pub walk_depth: u8,
+    /// Sort tree entries / tables alphanumerically by display name.
+    pub sort_alpha: bool,
     pub recent: Vec<String>,
 }
 
@@ -38,6 +40,7 @@ impl Default for Settings {
             refresh_s: 2.0,
             auto_discover: true,
             walk_depth: CONNECT_WALK,
+            sort_alpha: false,
             recent: Vec::new(),
         }
     }

@@ -263,6 +263,43 @@ pub fn normalize_root(input: &str) -> Result<String, String> {
     Ok(s)
 }
 
+/// Natural, case-insensitive ordering: digit runs compare numerically, so
+/// `in2` < `in10` and `Mic 9` < `Mic 10`.
+pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (mut x, mut y) = (a.chars().peekable(), b.chars().peekable());
+    loop {
+        match (x.peek().copied(), y.peek().copied()) {
+            (None, None) => return a.cmp(b),
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(c), Some(d)) if c.is_ascii_digit() && d.is_ascii_digit() => {
+                let take = |it: &mut std::iter::Peekable<std::str::Chars<'_>>| {
+                    let mut run = String::new();
+                    while let Some(c) = it.next_if(char::is_ascii_digit) {
+                        run.push(c);
+                    }
+                    run
+                };
+                let (rx, ry) = (take(&mut x), take(&mut y));
+                let (tx, ty) = (rx.trim_start_matches('0'), ry.trim_start_matches('0'));
+                let ord = tx.len().cmp(&ty.len()).then_with(|| tx.cmp(ty));
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (Some(c), Some(d)) => {
+                let ord = c.to_lowercase().cmp(d.to_lowercase());
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+                x.next();
+                y.next();
+            }
+        }
+    }
+}
+
 /// Short display version of a UUID.
 pub fn short_id(id: &str) -> &str {
     id.get(..8).unwrap_or(id)
@@ -468,6 +505,19 @@ mod tests {
         );
         assert_eq!(join("http://h/x/", "a/"), "http://h/x/a/");
         assert_eq!(join("http://h/x", "/a/"), "http://h/x/a/");
+    }
+
+    #[test]
+    fn natural_order() {
+        use std::cmp::Ordering::*;
+        assert_eq!(natural_cmp("in2", "in10"), Less);
+        assert_eq!(natural_cmp("Mic 10", "mic 9"), Greater);
+        assert_eq!(natural_cmp("a", "B"), Less);
+        assert_eq!(natural_cmp("ch007", "ch7"), Less); // tie broken by raw string
+        assert_eq!(natural_cmp("v1.10", "v1.3"), Greater);
+        let mut v = vec!["out10", "Out2", "out1", "aux"];
+        v.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(v, ["aux", "out1", "Out2", "out10"]);
     }
 
     #[test]

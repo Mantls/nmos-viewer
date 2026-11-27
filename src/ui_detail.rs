@@ -7,7 +7,7 @@ use crate::app::{Action, App, DetailTab};
 use crate::http::Method;
 use crate::nmos::{ResKind, ResourceIndex, Role, compact, str_field, urn_tail};
 use crate::tree::{LoadState, Tree};
-use crate::ui_tree::display_name;
+use crate::ui_tree::{display_name, sort_by_name};
 use crate::widgets::{JsonCtx, exchange_view, json_tree, kind_badge, resource_link, status_color};
 
 impl App {
@@ -73,6 +73,7 @@ impl App {
                                 &self.index,
                                 sel,
                                 kind,
+                                self.settings.sort_alpha,
                                 &mut self.actions,
                             )
                         });
@@ -181,7 +182,11 @@ impl App {
                 }
                 if !n.children.is_empty() && !n.leaf {
                     ui.strong(format!("{} children", n.children.len()));
-                    for &c in &n.children {
+                    let mut children = n.children.clone();
+                    if self.settings.sort_alpha {
+                        sort_by_name(&self.tree, &self.index, &mut children);
+                    }
+                    for c in children {
                         let cn = &self.tree.nodes[c];
                         ui.horizontal(|ui| {
                             if let Some(b) = crate::ui_tree::role_badge(&cn.role) {
@@ -335,9 +340,13 @@ fn collection_table(
     index: &ResourceIndex,
     sel: usize,
     kind: ResKind,
+    sort: bool,
     actions: &mut Vec<Action>,
 ) {
-    let children = &tree.nodes[sel].children;
+    let mut children = tree.nodes[sel].children.clone();
+    if sort {
+        sort_by_name(tree, index, &mut children);
+    }
     if children.is_empty() {
         ui.weak("Empty collection.");
         return;
@@ -362,7 +371,7 @@ fn collection_table(
             }
             ui.strong("version");
             ui.end_row();
-            for &c in children {
+            for &c in &children {
                 let Some(d) = tree.nodes[c].data.as_ref() else {
                     continue;
                 };

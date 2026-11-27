@@ -61,6 +61,9 @@ impl TreeNode {
     }
 }
 
+/// Reorders a list of sibling node ids in place.
+pub type SortFn<'a> = &'a dyn Fn(&mut [usize]);
+
 #[derive(Default)]
 pub struct Tree {
     pub nodes: Vec<TreeNode>,
@@ -273,9 +276,21 @@ impl Tree {
     }
 
     /// Visible rows (node index, depth) honouring the expansion state.
-    pub fn visible_rows(&self) -> Vec<(usize, usize)> {
+    /// `sort` (if given) reorders each sibling list, roots included.
+    pub fn visible_rows(&self, sort: Option<SortFn<'_>>) -> Vec<(usize, usize)> {
+        let ordered = |ids: &[usize]| {
+            let mut v = ids.to_vec();
+            if let Some(sort) = sort {
+                sort(&mut v);
+            }
+            v
+        };
         let mut out = Vec::new();
-        let mut stack: Vec<(usize, usize)> = self.roots.iter().rev().map(|&r| (r, 0)).collect();
+        let mut stack: Vec<(usize, usize)> = ordered(&self.roots)
+            .into_iter()
+            .rev()
+            .map(|r| (r, 0))
+            .collect();
         while let Some((i, d)) = stack.pop() {
             let n = &self.nodes[i];
             if n.removed {
@@ -283,7 +298,7 @@ impl Tree {
             }
             out.push((i, d));
             if n.expanded {
-                for &c in n.children.iter().rev() {
+                for c in ordered(&n.children).into_iter().rev() {
                     stack.push((c, d + 1));
                 }
             }

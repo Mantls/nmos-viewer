@@ -5,8 +5,8 @@ use serde_json::Value;
 
 use crate::app::{Action, App};
 use crate::http::Method;
-use crate::nmos::{Api, ResKind, ResourceIndex, Role, short_id};
-use crate::tree::{LoadState, Tree, TreeNode};
+use crate::nmos::{Api, ResKind, ResourceIndex, Role, natural_cmp, short_id};
+use crate::tree::{LoadState, SortFn, Tree, TreeNode};
 use crate::widgets::{badge, ok_color};
 
 const INDENT: f32 = 14.0;
@@ -65,6 +65,20 @@ fn active_state(n: &TreeNode, index: &ResourceIndex) -> Option<bool> {
         .and_then(Value::as_bool)
 }
 
+/// Sort node ids by display name (natural order), then URL for stability.
+pub fn sort_by_name(tree: &Tree, index: &ResourceIndex, ids: &mut [usize]) {
+    let mut keyed: Vec<(String, usize)> = ids
+        .iter()
+        .map(|&i| (display_name(&tree.nodes[i], index).0, i))
+        .collect();
+    keyed.sort_by(|(a, i), (b, j)| {
+        natural_cmp(a, b).then_with(|| tree.nodes[*i].url.cmp(&tree.nodes[*j].url))
+    });
+    for (slot, (_, i)) in ids.iter_mut().zip(keyed) {
+        *slot = i;
+    }
+}
+
 impl App {
     pub fn tree_ui(&mut self, ui: &mut egui::Ui) {
         let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
@@ -72,6 +86,8 @@ impl App {
             row,
             egui::Layout::right_to_left(egui::Align::Center),
             |ui| {
+                ui.toggle_value(&mut self.settings.sort_alpha, "A→Z")
+                    .on_hover_text("Sort entries alphanumerically by name / label\n(off: order as returned by the device)");
                 if ui.small_button("✖").on_hover_text("Clear filter").clicked() {
                     self.tree_filter.clear();
                 }
@@ -94,10 +110,14 @@ impl App {
         }
 
         let filter = self.tree_filter.trim().to_lowercase();
+        let (tree, index) = (&self.tree, &self.index);
+        let sort = |ids: &mut [usize]| sort_by_name(tree, index, ids);
+        let sort: Option<SortFn<'_>> = self.settings.sort_alpha.then_some(&sort);
         let rows: Vec<(usize, usize)> = if filter.is_empty() {
-            self.tree.visible_rows()
+            self.tree.visible_rows(sort)
         } else {
-            self.tree
+            let mut hits: Vec<usize> = self
+                .tree
                 .live()
                 .filter(|(_, n)| {
                     let (name, extra) = display_name(n, &self.index);
@@ -105,8 +125,12 @@ impl App {
                         || extra.is_some_and(|e| e.to_lowercase().contains(&filter))
                         || n.url.to_lowercase().contains(&filter)
                 })
-                .map(|(i, _)| (i, 0))
-                .collect()
+                .map(|(i, _)| i)
+                .collect();
+            if let Some(sort) = sort {
+                sort(&mut hits);
+            }
+            hits.into_iter().map(|i| (i, 0)).collect()
         };
 
         let row_height = ui.spacing().interact_size.y;

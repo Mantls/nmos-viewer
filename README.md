@@ -28,6 +28,7 @@ spirit of an NMOS explorer / Ember+ viewer.
   and activated together.
 - **Request log** with every HTTP exchange (status, timing, headers, bodies),
   and a **console** for any GET/POST/PUT/PATCH/DELETE.
+- Optional alphanumeric sorting (`A→Z` toggle; natural order, so `in2` < `in10`).
 - Auto refresh, adjustable timeout, and persistent connections and recent URLs.
 
 ## Usage
