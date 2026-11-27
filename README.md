@@ -40,6 +40,24 @@ cargo run --release -- 192.168.1.10:8080      # URLs on the command line are opt
 Right-click a tree node to refresh it, load its whole subtree, copy its URL or
 ID, open it in the console, or remove a root.
 
+## Building for Windows (cross compile from Linux)
+
+Uses cargo's built-in `--target` support with the MinGW-w64 toolchain. The
+settings live in `.cargo/config.toml`.
+
+```sh
+rustup target add x86_64-pc-windows-gnu
+sudo apt install gcc-mingw-w64-x86-64        # Debian / Ubuntu (Fedora: mingw64-gcc)
+
+cargo build-windows                           # = cargo build --release --target x86_64-pc-windows-gnu
+# → target/x86_64-pc-windows-gnu/release/nmos-viewer.exe
+```
+
+The `.exe` is self-contained: the C runtime is linked statically, so no
+MinGW DLLs need to be copied alongside it. Release builds open no console
+window. With Wine installed, `cargo run-windows -- <url>` starts it directly
+on Linux.
+
 ## Testing without hardware
 
 `tools/mock_nmos.py` (Python stdlib only) simulates a node with one audio

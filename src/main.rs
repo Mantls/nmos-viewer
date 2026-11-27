@@ -5,6 +5,8 @@
 //! registry as a lazily loaded tree.
 
 #![forbid(unsafe_code)]
+// No console window for Windows release builds (debug builds keep it for logs).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
 mod http;
