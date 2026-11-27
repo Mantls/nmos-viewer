@@ -1,7 +1,6 @@
 # NMOS Viewer
 
-A graphical debugging tool for AMWA NMOS devices and registries, written in
-100 % safe Rust (`#![forbid(unsafe_code)]`) with egui.
+A graphical debugging tool for AMWA NMOS devices and registries. Using Rust an egui; 99.99% LLM-written.
 
 It browses the **IS-04** (Node / Query API), **IS-05** (Connection API) and
 **IS-08** (Channel Mapping API) of a device as a lazily loaded tree, in the
