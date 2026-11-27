@@ -132,6 +132,8 @@ pub struct Is08State {
     pub last_activation: Option<Exchange>,
     pub loaded_once: bool,
     pub busy: usize,
+    /// Parsed matrix, rebuilt only when `io` or `active` change.
+    pub matrix: Option<crate::ui_is08::Matrix>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -609,6 +611,7 @@ impl App {
                     Is08Part::Io => st.io = ex.json().cloned(),
                     Is08Part::Active => st.active = ex.json().cloned(),
                 }
+                st.matrix = None;
             }
         }
     }

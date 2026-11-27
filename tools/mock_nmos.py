@@ -11,6 +11,7 @@ device's `controls`, to exercise the viewer's endpoint discovery.
 
 import copy
 import json
+import os
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -133,6 +134,22 @@ is08_map = {
     "out1": {"0": {"input": "in2", "channel_index": 0}, "1": {"input": "in2", "channel_index": 1}},
     "out2": {str(i): {"input": None, "channel_index": None} for i in range(4)},
 }
+
+# MOCK_IS08="<inputs>x<channels>,<outputs>x<channels>" adds a large extra
+# block of IS-08 I/O, e.g. MOCK_IS08=16x8,16x8 for a 128 x 128 matrix.
+if os.environ.get("MOCK_IS08"):
+    (ni, ci), (no, co) = (map(int, part.split("x")) for part in os.environ["MOCK_IS08"].split(","))
+    for i in range(ni):
+        is08_io["inputs"][f"bin{i + 1}"] = {
+            "properties": {"name": f"Big In {i + 1}", "description": ""}, "parent": {"type": None, "id": None},
+            "channels": [{"label": f"{c + 1}"} for c in range(ci)], "caps": {"reordering": True, "block_size": 1}}
+    for o in range(no):
+        oid = f"bout{o + 1}"
+        is08_io["outputs"][oid] = {
+            "properties": {"name": f"Big Out {o + 1}", "description": ""}, "source_id": None,
+            "channels": [{"label": f"{c + 1}"} for c in range(co)], "caps": {"routable_inputs": None}}
+        is08_map[oid] = {str(c): {"input": f"bin{(o % ni) + 1}", "channel_index": c % ci} for c in range(co)}
+
 lock = threading.Lock()
 
 

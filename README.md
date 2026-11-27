@@ -50,3 +50,10 @@ second port and are only advertised through device controls:
 python3 tools/mock_nmos.py &
 cargo run -- 127.0.0.1:12345
 ```
+
+To stress-test the IS-08 matrix, add a large block of I/O, for example
+128 × 128 channels:
+
+```sh
+MOCK_IS08=16x8,16x8 python3 tools/mock_nmos.py   # <inputs>x<channels>,<outputs>x<channels>
+```
