@@ -1,0 +1,12 @@
+[package]
+name = "nmos-viewer"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = { version = "0.37", features = ["persistence"] }
+egui_extras = "0.37"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+ureq = "3"
+url = "2.5.9"
