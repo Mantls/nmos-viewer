@@ -1,12 +1,13 @@
 //! Non-blocking HTTP client for the UI.
 //!
-//! Every request runs on its own short-lived worker thread using a shared
+//! Requests are executed by a small pool of worker threads sharing a
 //! `ureq::Agent`; results are delivered back through a channel and the UI is
 //! woken up with `request_repaint`. Non-2xx responses are *not* treated as
 //! errors, because seeing the body of a 400/404/500 is exactly what a
 //! debugging tool is for.
 
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
@@ -112,14 +113,6 @@ impl Exchange {
         self.result.as_ref().ok().and_then(|r| r.json.as_ref())
     }
 
-    pub fn ok_json(&self) -> Option<&Value> {
-        self.result
-            .as_ref()
-            .ok()
-            .filter(|r| r.is_success())
-            .and_then(|r| r.json.as_ref())
-    }
-
     pub fn ok_body(&self) -> Option<&str> {
         self.result
             .as_ref()
@@ -151,23 +144,42 @@ impl Exchange {
 
 pub struct HttpClient {
     agent: ureq::Agent,
-    tx: Sender<(u64, Exchange)>,
+    jobs: Sender<Job>,
     rx: Receiver<(u64, Exchange)>,
     next_id: u64,
     in_flight: usize,
-    ctx: eframe::egui::Context,
 }
+
+struct Job {
+    id: u64,
+    request: Request,
+    agent: ureq::Agent,
+}
+
+/// Maximum number of concurrent requests. Embedded NMOS devices often have
+/// tiny listen backlogs, so a tree walk must not open dozens of sockets.
+const WORKERS: usize = 6;
 
 impl HttpClient {
     pub fn new(ctx: eframe::egui::Context, timeout: Duration) -> Self {
         let (tx, rx) = channel();
+        let (jobs, job_rx) = channel::<Job>();
+        let job_rx = Arc::new(Mutex::new(job_rx));
+        for n in 0..WORKERS {
+            let job_rx = Arc::clone(&job_rx);
+            let tx = tx.clone();
+            let ctx = ctx.clone();
+            std::thread::Builder::new()
+                .name(format!("http-{n}"))
+                .spawn(move || worker(&job_rx, &tx, &ctx))
+                .expect("failed to spawn HTTP worker thread");
+        }
         Self {
             agent: Self::make_agent(timeout),
-            tx,
+            jobs,
             rx,
             next_id: 1,
             in_flight: 0,
-            ctx,
         }
     }
 
@@ -189,28 +201,18 @@ impl HttpClient {
         self.in_flight
     }
 
-    /// Start a request; returns a ticket identifying the response later.
+    /// Queue a request; returns a ticket identifying the response later.
     pub fn send(&mut self, request: Request) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         self.in_flight += 1;
-        let agent = self.agent.clone();
-        let tx = self.tx.clone();
-        let ctx = self.ctx.clone();
-        std::thread::spawn(move || {
-            let started = SystemTime::now();
-            let t0 = Instant::now();
-            let result = perform(&agent, &request);
-            let exchange = Exchange {
-                request,
-                started,
-                elapsed: t0.elapsed(),
-                result,
-            };
-            // The receiver only disappears when the app shuts down.
-            let _ = tx.send((id, exchange));
-            ctx.request_repaint();
-        });
+        let job = Job {
+            id,
+            request,
+            agent: self.agent.clone(),
+        };
+        // Workers live as long as `self.jobs`, so this cannot fail.
+        let _ = self.jobs.send(job);
         id
     }
 
@@ -222,10 +224,39 @@ impl HttpClient {
     }
 }
 
+fn worker(jobs: &Mutex<Receiver<Job>>, tx: &Sender<(u64, Exchange)>, ctx: &eframe::egui::Context) {
+    loop {
+        // Hold the lock only while waiting for the next job.
+        let job = match jobs.lock() {
+            Ok(rx) => rx.recv(),
+            Err(_) => return,
+        };
+        let Ok(Job { id, request, agent }) = job else {
+            return; // sender dropped: app is shutting down
+        };
+        let started = SystemTime::now();
+        let t0 = Instant::now();
+        let result = perform(&agent, &request);
+        let exchange = Exchange {
+            request,
+            started,
+            elapsed: t0.elapsed(),
+            result,
+        };
+        if tx.send((id, exchange)).is_err() {
+            return;
+        }
+        ctx.request_repaint();
+    }
+}
+
 fn perform(agent: &ureq::Agent, req: &Request) -> Result<Reply, String> {
     let body = req.body.clone().unwrap_or_default();
     let response = match req.method {
-        Method::Get => agent.get(&req.url).header("Accept", "application/json, */*").call(),
+        Method::Get => agent
+            .get(&req.url)
+            .header("Accept", "application/json, */*")
+            .call(),
         Method::Delete => agent.delete(&req.url).call(),
         Method::Post => agent
             .post(&req.url)

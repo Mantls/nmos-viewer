@@ -1,0 +1,51 @@
+# NMOS Viewer
+
+A graphical debugging tool for AMWA NMOS devices and registries, written in
+100 % safe Rust (`#![forbid(unsafe_code)]`) with egui.
+
+It browses the **IS-04** (Node / Query API), **IS-05** (Connection API) and
+**IS-08** (Channel Mapping API) of a device as a lazily loaded tree, in the
+spirit of an NMOS explorer / Ember+ viewer.
+
+## Features
+
+- **Endpoint tree**: enter a URL (`host:port`, `http://host:port` or any
+  `…/x-nmos/…` URL). The tree is walked automatically. Every NMOS URL ending in
+  `/` is expandable, and IS-04 collections show their resources with labels.
+- **Control discovery**: IS-05 / IS-08 endpoints advertised in IS-04
+  `devices[].controls` on another host or port are added as roots on their own.
+- **Properties**: a collapsible JSON property tree. IDs of known resources
+  become links (`→ TX Mic Sender`) and URLs can be opened in the console.
+- **Table view** for IS-04 collections (label, format, transport, device,
+  subscription state, …).
+- **IS-05 Connection**: staged vs. active parameters with diff highlighting and
+  constraints, Enable / Disable / Activate / Disconnect buttons,
+  *Connect to sender* (fetches the SDP from IS-05 `transportfile` or IS-04
+  `manifest_href`, then PATCHes the receiver), and a raw PATCH JSON editor
+  with templates.
+- **IS-08 Channel Map**: a crosspoint matrix (output channels × input channels)
+  that honours `routable_inputs`. Changes are activated immediately, or batched
+  and activated together.
+- **Request log** with every HTTP exchange (status, timing, headers, bodies),
+  and a **console** for any GET/POST/PUT/PATCH/DELETE.
+- Auto refresh, adjustable timeout, and persistent connections and recent URLs.
+
+## Usage
+
+```sh
+cargo run --release -- 192.168.1.10:8080      # URLs on the command line are optional
+```
+
+Right-click a tree node to refresh it, load its whole subtree, copy its URL or
+ID, open it in the console, or remove a root.
+
+## Testing without hardware
+
+`tools/mock_nmos.py` (Python stdlib only) simulates a node with one audio
+sender, one receiver and an IS-08 channel mapper. IS-05 and IS-08 run on a
+second port and are only advertised through device controls:
+
+```sh
+python3 tools/mock_nmos.py &
+cargo run -- 127.0.0.1:12345
+```

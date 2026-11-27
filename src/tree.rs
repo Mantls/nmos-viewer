@@ -137,15 +137,6 @@ impl Tree {
         }
     }
 
-    pub fn depth(&self, mut i: usize) -> usize {
-        let mut d = 0;
-        while let Some(p) = self.nodes[i].parent {
-            d += 1;
-            i = p;
-        }
-        d
-    }
-
     pub fn root_of(&self, mut i: usize) -> usize {
         while let Some(p) = self.nodes[i].parent {
             i = p;

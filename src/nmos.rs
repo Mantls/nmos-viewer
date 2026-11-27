@@ -108,9 +108,10 @@ pub struct ApiPath {
 
 impl ApiPath {
     pub fn parse(url: &str) -> Option<ApiPath> {
-        let pos = url.find("/x-nmos/").map(|p| p + "/x-nmos/".len()).or_else(|| {
-            url.strip_suffix("/x-nmos").map(|_| url.len())
-        })?;
+        let pos = url
+            .find("/x-nmos/")
+            .map(|p| p + "/x-nmos/".len())
+            .or_else(|| url.strip_suffix("/x-nmos").map(|_| url.len()))?;
         let base = format!("{}/", url[..pos].trim_end_matches('/'));
         let tail = url.get(pos..).unwrap_or("");
         let tail = tail.split(['?', '#']).next().unwrap_or("");
@@ -327,7 +328,9 @@ impl ResourceIndex {
     }
 
     pub fn label(&self, id: &str) -> Option<&str> {
-        self.get(id).map(IndexEntry::label).filter(|s| !s.is_empty())
+        self.get(id)
+            .map(IndexEntry::label)
+            .filter(|s| !s.is_empty())
     }
 
     /// "label (1234abcd)" or just the short id.
@@ -439,7 +442,10 @@ mod tests {
 
     #[test]
     fn normalize() {
-        assert_eq!(normalize_root("10.0.0.1:80").unwrap(), "http://10.0.0.1/x-nmos/");
+        assert_eq!(
+            normalize_root("10.0.0.1:80").unwrap(),
+            "http://10.0.0.1/x-nmos/"
+        );
         assert_eq!(
             normalize_root("http://h:8080").unwrap(),
             "http://h:8080/x-nmos/"
@@ -455,7 +461,7 @@ mod tests {
     fn api_path() {
         let p = ApiPath::parse("http://h:1/x-nmos/connection/v1.1/single/").unwrap();
         assert_eq!(p.base, "http://h:1/x-nmos/");
-        assert_eq!(p.api.unwrap().0, Api::Connection);
+        assert_eq!(p.api.as_ref().unwrap().0, Api::Connection);
         assert_eq!(
             p.version_url().as_deref(),
             Some("http://h:1/x-nmos/connection/v1.1/")
