@@ -1,5 +1,7 @@
 //! Central panel: details of the selected tree node.
 
+use std::sync::Arc;
+
 use eframe::egui::{self, RichText};
 use serde_json::Value;
 
@@ -7,7 +9,7 @@ use crate::app::{Action, App, DetailTab};
 use crate::http::Method;
 use crate::nmos::{ResKind, ResourceIndex, Role, compact, str_field, urn_tail};
 use crate::tree::{LoadState, Tree};
-use crate::ui_tree::{display_name, sort_by_name};
+use crate::ui_tree::display_name;
 use crate::widgets::{JsonCtx, exchange_view, json_tree, kind_badge, resource_link, status_color};
 
 impl App {
@@ -64,19 +66,7 @@ impl App {
             DetailTab::Raw => self.raw_ui(ui, sel),
             DetailTab::Table => {
                 if let Role::Is04Collection(kind) = role {
-                    egui::ScrollArea::both()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            collection_table(
-                                ui,
-                                &self.tree,
-                                &self.index,
-                                sel,
-                                kind,
-                                self.settings.sort_alpha,
-                                &mut self.actions,
-                            )
-                        });
+                    self.table_ui(ui, sel, kind);
                 }
             }
             DetailTab::Connection => {
@@ -169,6 +159,39 @@ impl App {
     }
 
     fn properties_ui(&mut self, ui: &mut egui::Ui, sel: usize) {
+        let has_children = {
+            let n = &self.tree.nodes[sel];
+            !n.children.is_empty() && !n.leaf
+        };
+        if has_children {
+            // Listings can have tens of thousands of entries: only lay out
+            // the rows that are on screen.
+            let children = self.ordered_children(sel);
+            ui.strong(format!("{} children", children.len()));
+            let row_h = ui.spacing().interact_size.y;
+            let (tree, index, actions) = (&self.tree, &self.index, &mut self.actions);
+            egui::ScrollArea::both()
+                .id_salt(("children", sel))
+                .auto_shrink([false, false])
+                .show_rows(ui, row_h, children.len(), |ui, range| {
+                    for &c in &children[range] {
+                        let cn = &tree.nodes[c];
+                        ui.horizontal(|ui| {
+                            if let Some(b) = crate::ui_tree::role_badge(&cn.role) {
+                                crate::widgets::badge(ui, b);
+                            }
+                            let (name, extra) = display_name(cn, index);
+                            if ui.link(name).clicked() {
+                                actions.push(Action::Select(c));
+                            }
+                            if let Some(e) = extra {
+                                ui.weak(e);
+                            }
+                        });
+                    }
+                });
+            return;
+        }
         let n = &self.tree.nodes[sel];
         egui::ScrollArea::both()
             .auto_shrink([false, false])
@@ -180,29 +203,6 @@ impl App {
                     relations(ui, *kind, d, &self.index, &mut self.actions);
                     ui.separator();
                 }
-                if !n.children.is_empty() && !n.leaf {
-                    ui.strong(format!("{} children", n.children.len()));
-                    let mut children = n.children.clone();
-                    if self.settings.sort_alpha {
-                        sort_by_name(&self.tree, &self.index, &mut children);
-                    }
-                    for c in children {
-                        let cn = &self.tree.nodes[c];
-                        ui.horizontal(|ui| {
-                            if let Some(b) = crate::ui_tree::role_badge(&cn.role) {
-                                crate::widgets::badge(ui, b);
-                            }
-                            let (name, extra) = display_name(cn, &self.index);
-                            if ui.link(name).clicked() {
-                                self.actions.push(Action::Select(c));
-                            }
-                            if let Some(e) = extra {
-                                ui.weak(e);
-                            }
-                        });
-                    }
-                    return;
-                }
                 if let Some(d) = &n.data {
                     let mut ctx = JsonCtx {
                         index: &self.index,
@@ -211,8 +211,16 @@ impl App {
                     };
                     json_tree(ui, d, &format!("props{sel}"), &mut ctx);
                 } else if let Some(t) = &n.text {
+                    let (shown, cut) = crate::widgets::truncate_for_display(t);
+                    if cut {
+                        ui.weak(format!(
+                            "Showing the first {} KiB of {} KiB.",
+                            shown.len() >> 10,
+                            t.len() >> 10
+                        ));
+                    }
                     ui.add(
-                        egui::TextEdit::multiline(&mut t.as_str())
+                        egui::TextEdit::multiline(&mut &*shown)
                             .code_editor()
                             .desired_width(f32::INFINITY),
                     );
@@ -224,30 +232,101 @@ impl App {
             });
     }
 
+    /// Rows of the collection table: sorted (if enabled) and filtered (cached).
+    fn table_rows(&mut self, sel: usize) -> Arc<Vec<usize>> {
+        let filter = self.table_filter.trim().to_lowercase();
+        let key = (
+            sel,
+            self.tree.generation,
+            self.index.generation,
+            self.settings.sort_alpha,
+            filter.clone(),
+        );
+        if let Some((k, v)) = &self.caches.table
+            && *k == key
+        {
+            return Arc::clone(v);
+        }
+        let children = self.ordered_children(sel);
+        let rows: Vec<usize> = children
+            .iter()
+            .copied()
+            .filter(|&c| {
+                let Some(d) = self.tree.nodes[c].data.as_deref() else {
+                    return false;
+                };
+                filter.is_empty()
+                    || crate::nmos::label_of(d).is_some_and(|l| l.to_lowercase().contains(&filter))
+                    || str_field(d, "id").is_some_and(|i| i.contains(&filter))
+                    || str_field(d, "description")
+                        .is_some_and(|l| l.to_lowercase().contains(&filter))
+            })
+            .collect();
+        let rows = Arc::new(rows);
+        self.caches.table = Some((key, Arc::clone(&rows)));
+        rows
+    }
+
+    fn table_ui(&mut self, ui: &mut egui::Ui, sel: usize, kind: ResKind) {
+        let rows = self.table_rows(sel);
+        let total = self.tree.nodes[sel].children.len();
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.table_filter)
+                    .hint_text("Filter label / id / description…")
+                    .desired_width(260.0),
+            );
+            if ui.small_button("✖").clicked() {
+                self.table_filter.clear();
+            }
+            if rows.len() == total {
+                ui.weak(format!("{total} {}", kind.plural()));
+            } else {
+                ui.weak(format!("{} of {total} {}", rows.len(), kind.plural()));
+            }
+        });
+        if total == 0 {
+            ui.weak("Empty collection.");
+            return;
+        }
+        collection_table(
+            ui,
+            &self.tree,
+            &self.index,
+            sel,
+            kind,
+            &rows,
+            &mut self.actions,
+        );
+    }
+
     fn raw_ui(&mut self, ui: &mut egui::Ui, sel: usize) {
         let n = &self.tree.nodes[sel];
         let Some(ex) = &n.last else {
             ui.weak("No request made yet.");
             return;
         };
+        // Pre-loaded IS-04 children: show the element, not the whole collection
+        // (the reply itself caches its own pretty form).
+        let element = n.url != ex.request.url;
         let key = (sel, ex.started);
-        if self.raw_cache.as_ref().is_none_or(|(k, _)| *k != key) {
-            // For pre-loaded IS-04 children show the element, not the whole collection.
-            let pretty = match &n.data {
-                Some(d) => serde_json::to_string_pretty(d).unwrap_or_default(),
-                None => ex
-                    .result
-                    .as_ref()
-                    .map(|r| r.body.clone())
-                    .unwrap_or_default(),
-            };
+        if element && self.raw_cache.as_ref().is_none_or(|(k, _)| *k != key) {
+            let pretty = n
+                .data
+                .as_deref()
+                .and_then(|d| serde_json::to_string_pretty(d).ok())
+                .unwrap_or_default();
             self.raw_cache = Some((key, pretty));
         }
-        let pretty = self.raw_cache.as_ref().map(|(_, s)| s.as_str());
+        let pretty = if element {
+            self.raw_cache.as_ref().map(|(_, s)| s.as_str())
+        } else {
+            None
+        };
         egui::ScrollArea::both()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                if n.url != ex.request.url {
+                if element {
                     ui.weak("Content was taken from the parent collection listing:");
                 }
                 exchange_view(ui, ex, pretty, &format!("raw{sel}"));
@@ -340,17 +419,10 @@ fn collection_table(
     index: &ResourceIndex,
     sel: usize,
     kind: ResKind,
-    sort: bool,
+    rows: &[usize],
     actions: &mut Vec<Action>,
 ) {
-    let mut children = tree.nodes[sel].children.clone();
-    if sort {
-        sort_by_name(tree, index, &mut children);
-    }
-    if children.is_empty() {
-        ui.weak("Empty collection.");
-        return;
-    }
+    use egui_extras::{Column, TableBuilder};
     let extra: &[&str] = match kind {
         ResKind::Node => &["hostname", "api"],
         ResKind::Device => &["type", "senders", "receivers"],
@@ -360,86 +432,110 @@ fn collection_table(
         ResKind::Receiver => &["format", "transport", "device", "subscription"],
         ResKind::Subscription => &["resource_path", "persist", "ws_href"],
     };
-    egui::Grid::new(("coll", sel))
+    let row_h = ui.spacing().interact_size.y;
+    let mut table = TableBuilder::new(ui)
+        .id_salt(("coll", sel))
         .striped(true)
-        .spacing([14.0, 4.0])
-        .show(ui, |ui| {
-            ui.strong("Label");
-            ui.strong("ID");
-            for h in extra {
-                ui.strong(*h);
+        .resizable(true)
+        .auto_shrink([false, false])
+        .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+        .column(Column::initial(220.0).at_least(60.0).clip(true))
+        .column(Column::initial(270.0).at_least(60.0).clip(true));
+    for _ in extra {
+        table = table.column(Column::initial(140.0).at_least(40.0).clip(true));
+    }
+    table = table.column(Column::remainder().at_least(60.0).clip(true));
+    table
+        .header(row_h, |mut h| {
+            h.col(|ui| {
+                ui.strong("Label");
+            });
+            h.col(|ui| {
+                ui.strong("ID");
+            });
+            for e in extra {
+                h.col(|ui| {
+                    ui.strong(*e);
+                });
             }
-            ui.strong("version");
-            ui.end_row();
-            for &c in &children {
-                let Some(d) = tree.nodes[c].data.as_ref() else {
-                    continue;
+            h.col(|ui| {
+                ui.strong("version");
+            });
+        })
+        .body(|body| {
+            body.rows(row_h, rows.len(), |mut row| {
+                let c = rows[row.index()];
+                let Some(d) = tree.nodes[c].data.as_deref() else {
+                    return;
                 };
-                let label = crate::nmos::label_of(d).unwrap_or("(no label)");
-                if ui.link(label).clicked() {
-                    actions.push(Action::Select(c));
-                }
-                let id = str_field(d, "id").unwrap_or("");
-                ui.label(RichText::new(id).monospace().small());
-                for h in extra {
-                    match *h {
-                        "device" => resource_link(
-                            ui,
-                            index,
-                            str_field(d, "device_id").unwrap_or(""),
-                            actions,
-                        ),
-                        "source" => resource_link(
-                            ui,
-                            index,
-                            str_field(d, "source_id").unwrap_or(""),
-                            actions,
-                        ),
-                        "flow" => {
-                            resource_link(ui, index, str_field(d, "flow_id").unwrap_or(""), actions)
-                        }
-                        "format" | "transport" | "type" => {
-                            ui.label(str_field(d, h).map(urn_tail).unwrap_or("—"));
-                        }
-                        "senders" | "receivers" => {
-                            let n = d.get(*h).and_then(Value::as_array).map_or(0, Vec::len);
-                            ui.label(n.to_string());
-                        }
-                        "api" => {
-                            let v = d
-                                .get("api")
-                                .and_then(|a| a.get("versions"))
-                                .map(compact)
-                                .unwrap_or_default();
-                            ui.label(v);
-                        }
-                        "subscription" => {
-                            let sub = d.get("subscription");
-                            let active = sub
-                                .and_then(|s| s.get("active"))
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false);
-                            let other = sub.and_then(|s| {
-                                str_field(s, "sender_id").or_else(|| str_field(s, "receiver_id"))
-                            });
-                            ui.horizontal(|ui| {
-                                if active {
-                                    ui.colored_label(crate::widgets::ok_color(ui), "●");
-                                } else {
-                                    ui.weak("○");
-                                }
-                                if let Some(o) = other {
-                                    resource_link(ui, index, o, actions);
-                                }
-                            });
-                        }
-                        key => {
-                            ui.label(d.get(key).map(compact).unwrap_or_else(|| "—".into()));
-                        }
+                row.col(|ui| {
+                    let label = crate::nmos::label_of(d).unwrap_or("(no label)");
+                    if ui.link(label).clicked() {
+                        actions.push(Action::Select(c));
                     }
+                });
+                row.col(|ui| {
+                    ui.label(
+                        RichText::new(str_field(d, "id").unwrap_or(""))
+                            .monospace()
+                            .small(),
+                    );
+                });
+                for h in extra {
+                    row.col(|ui| table_cell(ui, h, d, index, actions));
                 }
-                ui.weak(str_field(d, "version").unwrap_or(""));
-                ui.end_row();
-            }
+                row.col(|ui| {
+                    ui.weak(str_field(d, "version").unwrap_or(""));
+                });
+            });
         });
+}
+
+fn table_cell(
+    ui: &mut egui::Ui,
+    h: &str,
+    d: &Value,
+    index: &ResourceIndex,
+    actions: &mut Vec<Action>,
+) {
+    match h {
+        "device" => resource_link(ui, index, str_field(d, "device_id").unwrap_or(""), actions),
+        "source" => resource_link(ui, index, str_field(d, "source_id").unwrap_or(""), actions),
+        "flow" => resource_link(ui, index, str_field(d, "flow_id").unwrap_or(""), actions),
+        "format" | "transport" | "type" => {
+            ui.label(str_field(d, h).map(urn_tail).unwrap_or("—"));
+        }
+        "senders" | "receivers" => {
+            let n = d.get(h).and_then(Value::as_array).map_or(0, Vec::len);
+            ui.label(n.to_string());
+        }
+        "api" => {
+            let v = d
+                .get("api")
+                .and_then(|a| a.get("versions"))
+                .map(compact)
+                .unwrap_or_default();
+            ui.label(v);
+        }
+        "subscription" => {
+            let sub = d.get("subscription");
+            let active = sub
+                .and_then(|s| s.get("active"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let other =
+                sub.and_then(|s| str_field(s, "sender_id").or_else(|| str_field(s, "receiver_id")));
+            if active {
+                ui.colored_label(crate::widgets::ok_color(ui), "●");
+            } else {
+                ui.weak("○");
+            }
+            if let Some(o) = other {
+                resource_link(ui, index, o, actions);
+            }
+        }
+        key => {
+            ui.label(d.get(key).map(compact).unwrap_or_else(|| "—".into()));
+        }
+    }
 }

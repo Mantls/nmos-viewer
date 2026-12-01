@@ -78,25 +78,84 @@ pub struct JsonCtx<'a> {
     pub current: Option<usize>,
 }
 
+/// Containers with more entries than this are shown in collapsed groups
+/// ("[0 … 99]", "[100 … 199]", …) so that opening a device with 20 000
+/// receiver ids does not lay out 20 000 rows every frame.
+const CHUNK: usize = 100;
+
+/// Text bodies longer than this are cut for display (copy gets everything).
+pub const MAX_SHOWN: usize = 256 * 1024;
+
+/// Prefix of `s` that is cheap to lay out, and whether it was cut.
+pub fn truncate_for_display(s: &str) -> (&str, bool) {
+    if s.len() <= MAX_SHOWN {
+        (s, false)
+    } else {
+        (&s[..s.floor_char_boundary(MAX_SHOWN)], true)
+    }
+}
+
+fn container_len(v: &Value) -> usize {
+    match v {
+        Value::Object(m) => m.len(),
+        Value::Array(a) => a.len(),
+        _ => 0,
+    }
+}
+
+/// Render entries `range` of a container.
+fn container_entries(
+    ui: &mut egui::Ui,
+    v: &Value,
+    range: std::ops::Range<usize>,
+    path: &str,
+    depth: usize,
+    ctx: &mut JsonCtx<'_>,
+) {
+    let len = range.len();
+    match v {
+        Value::Object(m) => {
+            for (k, c) in m.iter().skip(range.start).take(len) {
+                json_entry(ui, k, c, &format!("{path}/{k}"), depth, ctx);
+            }
+        }
+        Value::Array(a) => {
+            for (i, c) in a.iter().enumerate().skip(range.start).take(len) {
+                json_entry(ui, &format!("[{i}]"), c, &format!("{path}/{i}"), depth, ctx);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Entries of a container, grouped into chunks when it is large.
+fn container_body(ui: &mut egui::Ui, v: &Value, path: &str, depth: usize, ctx: &mut JsonCtx<'_>) {
+    let len = container_len(v);
+    if len <= CHUNK {
+        container_entries(ui, v, 0..len, path, depth, ctx);
+        return;
+    }
+    for start in (0..len).step_by(CHUNK) {
+        let end = (start + CHUNK).min(len);
+        egui::CollapsingHeader::new(RichText::new(format!("[{start} … {}]", end - 1)).weak())
+            .id_salt(format!("{path}#{start}"))
+            .default_open(false)
+            .show(ui, |ui| {
+                container_entries(ui, v, start..end, path, depth, ctx)
+            });
+    }
+}
+
 /// Ember-style collapsible property tree.
 pub fn json_tree(ui: &mut egui::Ui, value: &Value, id_salt: &str, ctx: &mut JsonCtx<'_>) {
     match value {
-        Value::Object(map) => {
-            for (k, v) in map {
-                json_entry(ui, k, v, &format!("{id_salt}/{k}"), 0, ctx);
-            }
-            if map.is_empty() {
-                ui.weak("{} (empty object)");
-            }
+        Value::Object(map) if map.is_empty() => {
+            ui.weak("{} (empty object)");
         }
-        Value::Array(items) => {
-            for (i, v) in items.iter().enumerate() {
-                json_entry(ui, &format!("[{i}]"), v, &format!("{id_salt}/{i}"), 0, ctx);
-            }
-            if items.is_empty() {
-                ui.weak("[] (empty array)");
-            }
+        Value::Array(items) if items.is_empty() => {
+            ui.weak("[] (empty array)");
         }
+        Value::Object(_) | Value::Array(_) => container_body(ui, value, id_salt, 0, ctx),
         other => {
             ui.horizontal_wrapped(|ui| leaf_value(ui, "", other, ctx));
         }
@@ -126,38 +185,17 @@ fn json_entry(
     depth: usize,
     ctx: &mut JsonCtx<'_>,
 ) {
-    let is_container = matches!(v, Value::Object(m) if !m.is_empty())
-        || matches!(v, Value::Array(a) if !a.is_empty());
-    if is_container {
+    let len = container_len(v);
+    if len > 0 {
         let header = RichText::new(format!("{key}  {}", summary(v)));
         let small = match v {
-            Value::Object(m) => m.len() <= 12,
-            Value::Array(a) => a.len() <= 4,
-            _ => true,
+            Value::Object(_) => len <= 12,
+            _ => len <= 4,
         };
         egui::CollapsingHeader::new(header)
             .id_salt(path)
-            .default_open(depth < 1 || (depth < 3 && small))
-            .show(ui, |ui| match v {
-                Value::Object(m) => {
-                    for (k, c) in m {
-                        json_entry(ui, k, c, &format!("{path}/{k}"), depth + 1, ctx);
-                    }
-                }
-                Value::Array(a) => {
-                    for (i, c) in a.iter().enumerate() {
-                        json_entry(
-                            ui,
-                            &format!("[{i}]"),
-                            c,
-                            &format!("{path}/{i}"),
-                            depth + 1,
-                            ctx,
-                        );
-                    }
-                }
-                _ => {}
-            });
+            .default_open(len <= CHUNK && (depth < 1 || (depth < 3 && small)))
+            .show(ui, |ui| container_body(ui, v, path, depth + 1, ctx));
     } else {
         ui.horizontal_wrapped(|ui| {
             ui.add_space(ui.spacing().indent);
@@ -251,7 +289,8 @@ fn leaf_value(ui: &mut egui::Ui, key: &str, v: &Value, ctx: &mut JsonCtx<'_>) {
     }
 }
 
-/// Request/response details with headers and body.
+/// Request/response details with headers and body. `pretty_body`
+/// overrides the body text; by default the reply's cached pretty JSON is used.
 pub fn exchange_view(ui: &mut egui::Ui, ex: &Exchange, pretty_body: Option<&str>, id_salt: &str) {
     ui.horizontal_wrapped(|ui| {
         ui.label(
@@ -273,7 +312,11 @@ pub fn exchange_view(ui: &mut egui::Ui, ex: &Exchange, pretty_body: Option<&str>
         ui.label(format!("{:.1} ms", ex.elapsed.as_secs_f64() * 1000.0));
         ui.label(crate::widgets::time_of_day(ex.started));
         if let Ok(r) = &ex.result {
-            ui.label(format!("{} bytes", r.body.len()));
+            ui.label(format_bytes(r.body.len()));
+            if r.pages > 1 {
+                ui.label(format!("{} pages merged", r.pages))
+                    .on_hover_text("IS-04 Query API paging was followed to fetch every resource");
+            }
             ui.weak(r.content_type());
         }
     });
@@ -306,19 +349,35 @@ pub fn exchange_view(ui: &mut egui::Ui, ex: &Exchange, pretty_body: Option<&str>
                             }
                         });
                 });
-            let body = pretty_body.unwrap_or(&r.body);
+            let body = pretty_body.unwrap_or_else(|| r.pretty());
+            let (shown, cut) = truncate_for_display(body);
             ui.horizontal(|ui| {
                 ui.strong("Response body");
                 if ui.small_button("Copy").clicked() {
                     ui.ctx().copy_text(body.to_owned());
                 }
+                if cut {
+                    ui.weak(format!(
+                        "showing the first {} of {} (Copy gets everything)",
+                        format_bytes(shown.len()),
+                        format_bytes(body.len())
+                    ));
+                }
             });
             ui.add(
-                egui::TextEdit::multiline(&mut &*body)
+                egui::TextEdit::multiline(&mut &*shown)
                     .code_editor()
                     .desired_width(f32::INFINITY),
             );
         }
+    }
+}
+
+pub fn format_bytes(n: usize) -> String {
+    match n {
+        n if n >= 1 << 20 => format!("{:.1} MiB", n as f64 / f64::from(1u32 << 20)),
+        n if n >= 1 << 10 => format!("{:.1} KiB", n as f64 / 1024.0),
+        n => format!("{n} bytes"),
     }
 }
 

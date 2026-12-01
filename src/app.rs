@@ -1,6 +1,7 @@
 //! Application state, request bookkeeping and the top-level layout.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui;
@@ -17,6 +18,31 @@ const MAX_LOG: usize = 2000;
 /// x-nmos → api → version → collection → endpoint → endpoint listing.
 const CONNECT_WALK: u8 = 5;
 
+/// Key of the cached tree rows: recomputed only when one of these changes.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RowsKey {
+    pub tree_gen: u64,
+    pub index_gen: u64,
+    pub sort: bool,
+    pub filter: String,
+}
+
+/// Derived data that is expensive with tens of thousands of resources and
+/// therefore only rebuilt when the tree or the index changed.
+#[derive(Default)]
+pub struct Caches {
+    pub rows: Cached<RowsKey, Vec<(usize, usize)>>,
+    /// (node, tree gen, index gen, sort) → ordered children
+    pub children: Cached<(usize, u64, u64, bool), Vec<usize>>,
+    /// (tree gen, index gen) → connectable senders
+    pub senders: Cached<(u64, u64), Vec<crate::ui_is05::SenderCandidate>>,
+    /// (node, tree gen, index gen, sort, filter) → table rows after filtering
+    pub table: Cached<(usize, u64, u64, bool, String), Vec<usize>>,
+}
+
+/// A value together with the key it was computed for.
+pub type Cached<K, V> = Option<(K, Arc<V>)>;
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -26,6 +52,11 @@ pub struct Settings {
     pub refresh_s: f32,
     pub auto_discover: bool,
     pub walk_depth: u8,
+    /// Listings with more entries than this are not walked automatically.
+    pub walk_max_children: usize,
+    /// Maximum number of simultaneous HTTP requests.
+    pub max_concurrent: usize,
+    pub accept_invalid_certs: bool,
     /// Sort tree entries / tables alphanumerically by display name.
     pub sort_alpha: bool,
     pub recent: Vec<String>,
@@ -40,6 +71,9 @@ impl Default for Settings {
             refresh_s: 2.0,
             auto_discover: true,
             walk_depth: CONNECT_WALK,
+            walk_max_children: 64,
+            max_concurrent: 8,
+            accept_invalid_certs: false,
             sort_alpha: false,
             recent: Vec::new(),
         }
@@ -104,6 +138,7 @@ pub enum Action {
     },
     Is08Refresh(String),
     Is08Activate(String, Value),
+    CancelAll,
 }
 
 #[derive(Default)]
@@ -117,6 +152,7 @@ pub struct Is05State {
     pub editor: String,
     pub last_patch: Option<Exchange>,
     pub connect_sender: Option<String>,
+    pub sender_filter: String,
     pub loaded_once: bool,
     pub busy: usize,
 }
@@ -178,6 +214,8 @@ pub struct App {
     pub settings: Settings,
     pub url_input: String,
     pub tree_filter: String,
+    pub table_filter: String,
+    pub caches: Caches,
     pub detail_tab: DetailTab,
     pub bottom_tab: BottomTab,
     pub console: Console,
@@ -190,15 +228,19 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Result<Self, String> {
         let settings: Settings = cc
             .storage
             .and_then(|s| eframe::get_value(s, eframe::APP_KEY))
             .unwrap_or_default();
-        let http = HttpClient::new(
+        let mut http = HttpClient::new(
             cc.egui_ctx.clone(),
             Duration::from_secs_f32(settings.timeout_s.max(0.5)),
-        );
+            settings.max_concurrent,
+        )?;
+        if settings.accept_invalid_certs {
+            http.set_accept_invalid_certs(true)?;
+        }
         let mut app = Self {
             http,
             tree: Tree::default(),
@@ -213,6 +255,8 @@ impl App {
             url_input: settings.recent.first().cloned().unwrap_or_default(),
             settings,
             tree_filter: String::new(),
+            table_filter: String::new(),
+            caches: Caches::default(),
             detail_tab: DetailTab::Properties,
             bottom_tab: BottomTab::Log,
             console: Console {
@@ -232,7 +276,7 @@ impl App {
         for url in std::mem::take(&mut app.settings.roots) {
             app.connect(&url, None);
         }
-        app
+        Ok(app)
     }
 
     pub fn set_status(&mut self, msg: impl Into<String>, error: bool) {
@@ -291,7 +335,12 @@ impl App {
             return;
         }
         n.state = LoadState::Loading;
-        let ticket = self.http.send(Request::get(n.url.clone()));
+        // Query API collections may be paged; fetch and merge all pages.
+        let paged = matches!(n.role, Role::Is04Collection(_))
+            && ApiPath::parse(&n.url)
+                .and_then(|p| p.api)
+                .is_some_and(|a| a.0 == Api::Query);
+        let ticket = self.http.send(Request::get(n.url.clone()).paged(paged));
         self.pending.insert(ticket, Purpose::Load { node, walk });
     }
 
@@ -367,9 +416,25 @@ impl App {
         self.index_node(node);
 
         if matches!(role, Role::ApiList | Role::Api(_)) {
-            self.tree.nodes[node].expanded = true;
+            self.tree.set_expanded(node, true);
         }
         if walk == 0 {
+            return;
+        }
+        // Do not fan out into huge listings (e.g. 20 000 IS-05 receivers):
+        // their entries are loaded on demand when selected or expanded.
+        let unloaded = children
+            .iter()
+            .filter(|&&c| self.tree.nodes[c].state == LoadState::Unloaded)
+            .count();
+        if unloaded > self.settings.walk_max_children {
+            self.set_status(
+                format!(
+                    "Not walking {} entries of {} automatically (limit {} in Settings); they load on demand",
+                    unloaded, self.tree.nodes[node].url, self.settings.walk_max_children
+                ),
+                false,
+            );
             return;
         }
         let to_walk: Vec<usize> = match role {
@@ -386,7 +451,7 @@ impl App {
         };
         if matches!(role, Role::Api(_)) {
             for &c in &to_walk {
-                self.tree.nodes[c].expanded = true;
+                self.tree.set_expanded(c, true);
             }
         }
         for c in to_walk {
@@ -401,21 +466,24 @@ impl App {
         match role {
             Role::Is04Resource(kind, _) => {
                 if let Some(d) = self.tree.nodes[node].data.clone() {
-                    self.index.insert(kind, &d, node);
                     if kind == ResKind::Device {
-                        devices.push(d);
+                        devices.push(d.clone());
                     }
+                    self.index.insert(kind, d, node);
                 }
             }
             Role::Is04Collection(kind) => {
-                for c in self.tree.nodes[node].children.clone() {
+                for &c in &self.tree.nodes[node].children {
                     if let Some(d) = self.tree.nodes[c].data.clone() {
-                        self.index.insert(kind, &d, c);
                         if kind == ResKind::Device {
-                            devices.push(d);
+                            devices.push(d.clone());
                         }
+                        self.index.insert(kind, d, c);
                     }
                 }
+                // Forget resources that disappeared from the collection.
+                let tree = &self.tree;
+                self.index.remove_nodes(|n| tree.nodes[n].removed);
             }
             _ => {}
         }
@@ -660,13 +728,11 @@ impl App {
         match &n.role {
             Role::Is05Endpoint(..) => Some(n.url.clone()),
             Role::Is05Part(..) => n.parent.map(|p| self.tree.nodes[p].url.clone()),
-            Role::Is04Resource(ResKind::Sender | ResKind::Receiver, id) => {
-                let id = id.clone();
-                self.tree
-                    .live()
-                    .find(|(_, c)| matches!(&c.role, Role::Is05Endpoint(_, cid) if *cid == id))
-                    .map(|(_, c)| c.url.clone())
-            }
+            Role::Is04Resource(ResKind::Sender | ResKind::Receiver, id) => self
+                .tree
+                .nodes_for_id(id)
+                .find(|&c| matches!(self.tree.nodes[c].role, Role::Is05Endpoint(..)))
+                .map(|c| self.tree.nodes[c].url.clone()),
             _ => None,
         }
     }
@@ -703,7 +769,7 @@ impl App {
         // Make sure the node is visible.
         for p in self.tree.path(node) {
             if p != node {
-                self.tree.nodes[p].expanded = true;
+                self.tree.set_expanded(p, true);
             }
         }
         if self.tree.nodes[node].state == LoadState::Unloaded {
@@ -754,25 +820,26 @@ impl App {
                     None => self.set_status(format!("{url} is not in the tree"), true),
                 },
                 Action::Toggle(i) => {
-                    let n = &mut self.tree.nodes[i];
-                    n.expanded = !n.expanded;
-                    if n.expanded && n.state == LoadState::Unloaded {
+                    let expanded = !self.tree.nodes[i].expanded;
+                    self.tree.set_expanded(i, expanded);
+                    if expanded && self.tree.nodes[i].state == LoadState::Unloaded {
                         self.load(i, 0);
                     }
                 }
                 Action::Load(i, walk) => {
                     if walk > 0 {
-                        self.tree.nodes[i].expanded = true;
+                        self.tree.set_expanded(i, true);
                     }
                     self.load(i, walk);
                 }
                 Action::CollapseAll(i) => {
                     let mut stack = vec![i];
                     while let Some(j) = stack.pop() {
-                        self.tree.nodes[j].expanded = false;
+                        self.tree.set_expanded(j, false);
                         stack.extend(self.tree.nodes[j].children.iter().copied());
                     }
                 }
+                Action::CancelAll => self.cancel_all(),
                 Action::RemoveRoot(r) => {
                     self.tree.remove_root(r);
                     let tree = &self.tree;
@@ -834,7 +901,39 @@ impl App {
             None
         };
         self.console.busy = true;
-        self.send(Request { method, url, body }, Purpose::Console);
+        self.send(Request::new(method, url, body), Purpose::Console);
+    }
+
+    /// Abort all outstanding requests and reset the state waiting on them.
+    pub fn cancel_all(&mut self) {
+        let cancelled = self.http.cancel_all();
+        let n = cancelled.len();
+        for ticket in cancelled {
+            match self.pending.remove(&ticket) {
+                Some(Purpose::Load { node, .. }) => {
+                    if let Some(n) = self.tree.nodes.get_mut(node)
+                        && n.state == LoadState::Loading
+                    {
+                        n.state = if n.last.is_some() {
+                            LoadState::Loaded
+                        } else {
+                            LoadState::Unloaded
+                        };
+                    }
+                }
+                Some(Purpose::Console) => self.console.busy = false,
+                _ => {}
+            }
+        }
+        self.pending.clear();
+        for st in self.is05.values_mut() {
+            st.busy = 0;
+        }
+        for st in self.is08.values_mut() {
+            st.busy = 0;
+        }
+        self.tree.touch();
+        self.set_status(format!("Cancelled {n} request(s)"), false);
     }
 
     // ------------------------------------------------------------------
@@ -896,9 +995,39 @@ impl App {
                     }
                 });
                 ui.horizontal(|ui| {
+                    ui.label("Concurrent requests");
+                    if ui
+                        .add(egui::DragValue::new(&mut self.settings.max_concurrent).range(1..=64))
+                        .on_hover_text("Requests on the wire at once; the rest are queued.\nKeep low for small embedded devices.")
+                        .changed()
+                    {
+                        self.http.set_max_concurrent(self.settings.max_concurrent);
+                    }
+                });
+                ui.horizontal(|ui| {
                     ui.label("Walk depth on connect");
                     ui.add(egui::DragValue::new(&mut self.settings.walk_depth).range(0..=10));
                 });
+                ui.horizontal(|ui| {
+                    ui.label("Don't auto-walk listings with more than");
+                    ui.add(
+                        egui::DragValue::new(&mut self.settings.walk_max_children)
+                            .range(1..=100_000),
+                    );
+                    ui.label("entries");
+                });
+                if ui
+                    .checkbox(
+                        &mut self.settings.accept_invalid_certs,
+                        "Accept invalid / self-signed TLS certificates",
+                    )
+                    .changed()
+                    && let Err(e) = self
+                        .http
+                        .set_accept_invalid_certs(self.settings.accept_invalid_certs)
+                {
+                    self.set_status(e, true);
+                }
                 ui.checkbox(
                     &mut self.settings.auto_discover,
                     "Follow IS-04 device controls (auto-add IS-05/IS-08 endpoints)",
@@ -924,7 +1053,15 @@ impl App {
             let n = self.http.in_flight();
             if n > 0 {
                 ui.add(egui::Spinner::new().size(12.0));
-                ui.label(format!("{n} request(s) in flight"));
+                let running = self.http.running();
+                ui.label(format!("{running} running · {} queued", n - running));
+                if ui
+                    .small_button("Cancel")
+                    .on_hover_text("Abort all outstanding requests")
+                    .clicked()
+                {
+                    self.actions.push(Action::CancelAll);
+                }
             } else {
                 ui.weak("idle");
             }
@@ -1011,5 +1148,121 @@ impl eframe::App for App {
             .map(|&r| self.tree.nodes[r].url.clone())
             .collect();
         eframe::set_value(storage, eframe::APP_KEY, &s);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// Headless frame timing against `MOCK_SCALE=20000 python3 tools/mock_nmos.py`:
+    /// `cargo test --release -- --ignored frame_times --nocapture`
+    #[test]
+    #[ignore = "needs tools/mock_nmos.py running"]
+    fn frame_times() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut app = App::new(&cc).unwrap();
+        app.settings.walk_depth = 6;
+        let mut run = |app: &mut App, label: &str, frames: usize| -> Duration {
+            let mut worst = Duration::ZERO;
+            let mut total = Duration::ZERO;
+            for _ in 0..frames {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1400.0, 900.0),
+                    )),
+                    ..Default::default()
+                };
+                let t0 = Instant::now();
+                eframe::App::logic(app, &ctx, &mut frame);
+                let out = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
+                let _ = ctx.tessellate(out.shapes, out.pixels_per_point);
+                let dt = t0.elapsed();
+                worst = worst.max(dt);
+                total += dt;
+            }
+            if !label.is_empty() {
+                println!(
+                    "{label:<40} avg {:>7.2} ms  worst {:>7.2} ms",
+                    total.as_secs_f64() * 1000.0 / frames as f64,
+                    worst.as_secs_f64() * 1000.0
+                );
+            }
+            worst
+        };
+        let t0 = Instant::now();
+        app.connect("127.0.0.1:12345", None);
+        app.connect("127.0.0.1:12347", None);
+        let mut worst = Duration::ZERO;
+        while app.http.in_flight() > 0 || t0.elapsed() < Duration::from_millis(500) {
+            worst = worst.max(run(&mut app, "", 1));
+            std::thread::sleep(Duration::from_millis(10));
+            assert!(t0.elapsed() < Duration::from_secs(120));
+        }
+        println!(
+            "loaded in {:?} (worst frame {worst:?}): {} nodes, {} indexed",
+            t0.elapsed(),
+            app.tree.nodes.len(),
+            app.index.entries.len()
+        );
+        run(&mut app, "idle", 20);
+        let find = |app: &App, suffix: &str| {
+            app.tree
+                .live()
+                .find(|(_, n)| n.url.ends_with(suffix))
+                .map(|(i, _)| i)
+                .unwrap_or_else(|| panic!("{suffix} not in tree"))
+        };
+        // Expand every big listing in the tree.
+        for suffix in [
+            "node/v1.3/senders/",
+            "node/v1.3/receivers/",
+            "query/v1.3/receivers/",
+            "single/receivers/",
+        ] {
+            let i = find(&app, suffix);
+            app.tree.set_expanded(i, true);
+        }
+        run(&mut app, "tree: 80k rows expanded", 20);
+        app.settings.sort_alpha = true;
+        run(&mut app, "tree: sorted A→Z", 20);
+        app.tree_filter = "receiver 1999".into();
+        run(&mut app, "tree: filtered", 20);
+        app.tree_filter.clear();
+        let rx = find(&app, "query/v1.3/receivers/");
+        app.actions.push(Action::Select(rx));
+        run(&mut app, "query receivers: table", 20);
+        app.detail_tab = DetailTab::Properties;
+        run(&mut app, "query receivers: children list", 20);
+        app.detail_tab = DetailTab::Raw;
+        run(&mut app, "query receivers: raw", 20);
+        let dev = find(
+            &app,
+            "node/v1.3/devices/1b4c3e8a-0000-4000-8000-000000000002",
+        );
+        app.actions.push(Action::Select(dev));
+        run(&mut app, "device (40k ids): properties", 20);
+        let ep = find(
+            &app,
+            "single/receivers/7ec00000-0000-4000-8000-000000000042/",
+        );
+        app.actions.push(Action::Select(ep));
+        let t0 = Instant::now();
+        while app.http.in_flight() > 0 || t0.elapsed() < Duration::from_millis(200) {
+            run(&mut app, "", 1);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        run(&mut app, "IS-05 receiver (20k sender picker)", 20);
+        app.is05
+            .values_mut()
+            .for_each(|s| s.sender_filter = "sender 77".into());
+        run(&mut app, "IS-05 receiver, picker filtered", 20);
+        app.bottom_tab = BottomTab::Log;
+        app.log_selected = Some(0);
+        run(&mut app, "log detail", 20);
     }
 }

@@ -27,6 +27,15 @@ spirit of an NMOS explorer / Ember+ viewer.
   and activated together.
 - **Request log** with every HTTP exchange (status, timing, headers, bodies),
   and a **console** for any GET/POST/PUT/PATCH/DELETE.
+- **Built for large systems**: tested with 20 000 senders + 20 000 receivers
+  (120 000 tree nodes). HTTP runs on tokio + reqwest with a bounded request
+  queue (*Concurrent requests* in Settings, default 8; queued requests can be
+  cancelled from the status bar). IS-04 Query API paging is followed
+  automatically, and the pages are merged into one collection. Listings above
+  a configurable size are not auto-walked; their entries load on demand. The
+  tree, tables, sender picker and large JSON arrays are virtualised or chunked,
+  so only visible rows are laid out.
+- HTTPS (rustls), optionally accepting self-signed certificates.
 - Optional alphanumeric sorting (`A→Z` toggle; natural order, so `in2` < `in10`).
 - Auto refresh, adjustable timeout, and persistent connections and recent URLs.
 
@@ -66,6 +75,16 @@ second port and are only advertised through device controls:
 ```sh
 python3 tools/mock_nmos.py &
 cargo run -- 127.0.0.1:12345
+```
+
+The mock also serves a paged IS-04 Query API on port 12347. To simulate a
+huge device / registry, add `MOCK_SCALE` extra senders and receivers:
+
+```sh
+MOCK_SCALE=20000 python3 tools/mock_nmos.py &
+cargo run --release -- 127.0.0.1:12345 127.0.0.1:12347
+# HTTP / paging and headless frame-time checks against the running mock:
+MOCK_SCALE=20000 cargo test --release -- --ignored --nocapture
 ```
 
 To stress-test the IS-08 matrix, add a large block of I/O, for example

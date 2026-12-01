@@ -1,13 +1,17 @@
 //! IS-05 Connection API view: staged vs. active parameters, quick
 //! activation, receiver → sender connection and a raw PATCH editor.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use eframe::egui::{self, Color32, RichText};
 use serde_json::{Map, Value, json};
 
 use crate::app::{Action, App, Is05State};
 use crate::http::Method;
 use crate::nmos::{
-    ResKind, ResourceIndex, Role, compact, describe_constraint, join, short_id, str_field, urn_tail,
+    ResKind, ResourceIndex, Role, compact, describe_constraint, join, natural_cmp, short_id,
+    str_field, urn_tail,
 };
 use crate::tree::Tree;
 use crate::widgets::{exchange_view, ok_color, resource_link};
@@ -23,10 +27,12 @@ pub struct SenderCandidate {
 /// tree (SDP via `transportfile/`) and IS-04 senders (SDP via `manifest_href`).
 pub fn sender_candidates(tree: &Tree, index: &ResourceIndex) -> Vec<SenderCandidate> {
     let mut out: Vec<SenderCandidate> = Vec::new();
+    let mut pos: HashMap<String, usize> = HashMap::new();
     for (_, n) in tree.live() {
         if let Role::Is05Endpoint(true, id) = &n.role
-            && !out.iter().any(|c| c.id == *id)
+            && !pos.contains_key(id)
         {
+            pos.insert(id.clone(), out.len());
             out.push(SenderCandidate {
                 id: id.clone(),
                 label: index.label(id).unwrap_or("").to_owned(),
@@ -36,37 +42,53 @@ pub fn sender_candidates(tree: &Tree, index: &ResourceIndex) -> Vec<SenderCandid
         }
     }
     for (id, e) in index.of_kind(ResKind::Sender) {
-        let manifest = str_field(&e.data, "manifest_href")
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        match out.iter_mut().find(|c| c.id == *id) {
-            Some(c) => {
-                if c.label.is_empty() {
-                    c.label = e.label().to_owned();
+        match pos.get(id) {
+            Some(&p) => {
+                if out[p].label.is_empty() {
+                    out[p].label = e.label().to_owned();
                 }
             }
-            None => out.push(SenderCandidate {
-                id: id.clone(),
-                label: e.label().to_owned(),
-                sdp_url: manifest,
-                source: "IS-04",
-            }),
+            None => {
+                let manifest = str_field(&e.data, "manifest_href")
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                pos.insert(id.clone(), out.len());
+                out.push(SenderCandidate {
+                    id: id.clone(),
+                    label: e.label().to_owned(),
+                    sdp_url: manifest,
+                    source: "IS-04",
+                });
+            }
         }
     }
-    out.sort_by(|a, b| a.label.cmp(&b.label).then(a.id.cmp(&b.id)));
+    out.sort_by(|a, b| natural_cmp(&a.label, &b.label).then(a.id.cmp(&b.id)));
     out
 }
 
 impl App {
+    /// Connectable senders, rebuilt only when the tree or index changed.
+    fn cached_sender_candidates(&mut self) -> Arc<Vec<SenderCandidate>> {
+        let key = (self.tree.generation, self.index.generation);
+        if let Some((k, v)) = &self.caches.senders
+            && *k == key
+        {
+            return Arc::clone(v);
+        }
+        let v = Arc::new(sender_candidates(&self.tree, &self.index));
+        self.caches.senders = Some((key, Arc::clone(&v)));
+        v
+    }
+
     pub fn is05_ui(&mut self, ui: &mut egui::Ui, ep: &str) {
         let (is_sender, id) = match Role::classify(ep) {
             Role::Is05Endpoint(s, id) => (s, id),
             _ => return,
         };
         let candidates = if is_sender {
-            Vec::new()
+            Arc::new(Vec::new())
         } else {
-            sender_candidates(&self.tree, &self.index)
+            self.cached_sender_candidates()
         };
         let Some(st) = self.is05.get_mut(ep) else {
             self.actions.push(Action::Is05Refresh(ep.to_owned()));
@@ -186,46 +208,7 @@ fn is05_view(
     // ---- Receiver: connect ---------------------------------------------
     if !is_sender {
         ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Connect to sender:");
-            let selected_text = st
-                .connect_sender
-                .as_ref()
-                .and_then(|s| candidates.iter().find(|c| c.id == *s))
-                .map(candidate_text)
-                .unwrap_or_else(|| "choose…".into());
-            egui::ComboBox::from_id_salt(("connect", ep))
-                .selected_text(selected_text)
-                .width(340.0)
-                .show_ui(ui, |ui| {
-                    if candidates.is_empty() {
-                        ui.weak("No senders known – connect to the sender's device or a registry.");
-                    }
-                    for c in candidates {
-                        ui.selectable_value(&mut st.connect_sender, Some(c.id.clone()), candidate_text(c));
-                    }
-                });
-            let chosen = st
-                .connect_sender
-                .as_ref()
-                .and_then(|s| candidates.iter().find(|c| c.id == *s));
-            let hover = match chosen.and_then(|c| c.sdp_url.as_deref()) {
-                Some(u) => format!("GET SDP from {u}, then PATCH staged with transport_file, master_enable=true, activate immediately"),
-                None => "No SDP available: PATCH sender_id + master_enable only".to_owned(),
-            };
-            if ui
-                .add_enabled(chosen.is_some(), egui::Button::new("Connect"))
-                .on_hover_text(hover)
-                .clicked()
-                && let Some(c) = chosen
-            {
-                actions.push(Action::Is05Connect {
-                    receiver: ep.to_owned(),
-                    sender_id: c.id.clone(),
-                    sdp_url: c.sdp_url.clone(),
-                });
-            }
-        });
+        connect_picker(ui, ep, st, candidates, actions);
     }
 
     if !st.errors.is_empty() {
@@ -345,6 +328,81 @@ fn is05_view(
             .default_open(ex.error_summary().is_some())
             .show(ui, |ui| exchange_view(ui, ex, None, &format!("patch{ep}")));
     }
+}
+
+/// Searchable sender list (virtualised: registries list tens of thousands).
+fn connect_picker(
+    ui: &mut egui::Ui,
+    ep: &str,
+    st: &mut Is05State,
+    candidates: &[SenderCandidate],
+    actions: &mut Vec<Action>,
+) {
+    let chosen = st
+        .connect_sender
+        .as_ref()
+        .and_then(|s| candidates.iter().find(|c| c.id == *s));
+    let header = match chosen {
+        Some(c) => format!("Connect to sender: {}", candidate_text(c)),
+        None => format!("Connect to sender ({} known)", candidates.len()),
+    };
+    egui::CollapsingHeader::new(RichText::new(header).strong())
+        .id_salt(("connect", ep))
+        .default_open(true)
+        .show(ui, |ui| {
+            if candidates.is_empty() {
+                ui.weak("No senders known – connect to the sender's device or a registry.");
+                return;
+            }
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut st.sender_filter)
+                        .hint_text("Search label / id…")
+                        .desired_width(260.0),
+                );
+                let hover = match chosen.and_then(|c| c.sdp_url.as_deref()) {
+                    Some(u) => format!("GET SDP from {u}, then PATCH staged with transport_file, master_enable=true, activate immediately"),
+                    None => "No SDP available: PATCH sender_id + master_enable only".to_owned(),
+                };
+                if ui
+                    .add_enabled(chosen.is_some(), egui::Button::new("Connect"))
+                    .on_hover_text(hover)
+                    .clicked()
+                    && let Some(c) = chosen
+                {
+                    actions.push(Action::Is05Connect {
+                        receiver: ep.to_owned(),
+                        sender_id: c.id.clone(),
+                        sdp_url: c.sdp_url.clone(),
+                    });
+                }
+            });
+            let filter = st.sender_filter.trim().to_lowercase();
+            let shown: Vec<&SenderCandidate> = candidates
+                .iter()
+                .filter(|c| {
+                    filter.is_empty()
+                        || c.label.to_lowercase().contains(&filter)
+                        || c.id.contains(&filter)
+                })
+                .collect();
+            if shown.len() != candidates.len() {
+                ui.weak(format!("{} of {} senders", shown.len(), candidates.len()));
+            }
+            let row_h = ui.spacing().interact_size.y;
+            egui::ScrollArea::vertical()
+                .id_salt(("connect_list", ep))
+                .max_height(row_h * 8.0)
+                .auto_shrink([false, true])
+                .show_rows(ui, row_h, shown.len(), |ui, range| {
+                    for c in &shown[range] {
+                        let selected = st.connect_sender.as_deref() == Some(c.id.as_str());
+                        if ui.selectable_label(selected, candidate_text(c)).clicked() {
+                            st.connect_sender = Some(c.id.clone());
+                        }
+                    }
+                });
+        });
 }
 
 fn candidate_text(c: &SenderCandidate) -> String {

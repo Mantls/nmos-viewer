@@ -43,7 +43,7 @@ impl App {
             .iter()
             .enumerate()
             .filter(|(_, e)| {
-                (!self.log_errors_only || e.exchange.error_summary().is_some())
+                (!self.log_errors_only || e.exchange.is_error())
                     && (filter.is_empty()
                         || e.exchange.request.url.to_lowercase().contains(&filter))
             })
@@ -74,15 +74,11 @@ impl App {
                             self.log_selected = None;
                         }
                     });
-                    let pretty = entry
-                        .exchange
-                        .json()
-                        .and_then(|j| serde_json::to_string_pretty(j).ok());
                     egui::ScrollArea::both()
                         .id_salt("log_detail")
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            exchange_view(ui, &entry.exchange, pretty.as_deref(), "logdetail");
+                            exchange_view(ui, &entry.exchange, None, "logdetail");
                         });
                 });
         }
@@ -122,8 +118,10 @@ impl App {
                                 Some(i)
                             };
                         }
-                        if let Some(err) = ex.error_summary() {
-                            r.on_hover_text(err);
+                        if ex.is_error() {
+                            r.on_hover_ui(|ui| {
+                                ui.label(ex.error_summary().unwrap_or_default());
+                            });
                         }
                     });
                 }
@@ -182,10 +180,7 @@ impl App {
                 .id_salt("console_resp")
                 .auto_shrink([false, false])
                 .show(&mut cols[1], |ui| match &self.console.last {
-                    Some(ex) => {
-                        let pretty = ex.json().and_then(|j| serde_json::to_string_pretty(j).ok());
-                        exchange_view(ui, ex, pretty.as_deref(), "console");
-                    }
+                    Some(ex) => exchange_view(ui, ex, None, "console"),
                     None => {
                         ui.weak("No request sent yet.");
                     }

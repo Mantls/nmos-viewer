@@ -4,6 +4,7 @@
 IS-04 Node API      on http://127.0.0.1:12345/x-nmos/node/v1.3/
 IS-05 Connection API on http://127.0.0.1:12346/x-nmos/connection/v1.1/
 IS-08 Channel Mapping on http://127.0.0.1:12346/x-nmos/channelmapping/v1.0/
+IS-04 Query API     on http://127.0.0.1:12347/x-nmos/query/v1.3/  (paged)
 
 The IS-05/IS-08 APIs live on a second port and are only advertised via the
 device's `controls`, to exercise the viewer's endpoint discovery.
@@ -19,6 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 HOST = "127.0.0.1"
 NODE_PORT = 12345
 CTRL_PORT = 12346
+QUERY_PORT = 12347
 CTRL = f"http://{HOST}:{CTRL_PORT}/x-nmos"
 
 
@@ -109,6 +111,22 @@ is05 = {
                          "source_ip": {}, "multicast_ip": {}, "rtp_enabled": {}}],
     }},
 }
+# MOCK_SCALE=<n> adds n extra senders and n extra receivers (IS-04 + IS-05),
+# e.g. MOCK_SCALE=20000 to test huge devices / registries.
+SCALE = int(os.environ.get("MOCK_SCALE", "0"))
+for k in range(SCALE):
+    tid = f"5e7d0000-0000-4000-8000-{k:012d}"
+    rid = f"7ec00000-0000-4000-8000-{k:012d}"
+    IS04["senders"].append(dict(copy.deepcopy(sender), id=tid, label=f"Sender {k + 1}",
+                                manifest_href=f"{CTRL}/connection/v1.1/single/senders/{tid}/transportfile/"))
+    IS04["receivers"].append(dict(copy.deepcopy(receiver), id=rid, label=f"Receiver {k + 1}"))
+    device["senders"].append(tid)
+    device["receivers"].append(rid)
+    is05["senders"][tid] = copy.deepcopy(is05["senders"][TX_ID])
+    is05["receivers"][rid] = copy.deepcopy(is05["receivers"][RX_ID])
+# Look up IS-04 resources by id (the PATCH handler updates their subscription).
+IS04_BY_ID = {o["id"]: o for coll in IS04.values() if isinstance(coll, list) for o in coll}
+
 for kind in is05.values():
     for e in kind.values():
         e["active"] = copy.deepcopy(e["staged"])
@@ -173,12 +191,14 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         print(f"[{self.server.server_port}] {fmt % args}")
 
-    def send_json(self, code, body):
-        data = json.dumps(body, indent=2).encode()
+    def send_json(self, code, body, headers=()):
+        data = json.dumps(body, indent=None if SCALE else 2).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Access-Control-Allow-Origin", "*")
+        for k, v in headers:
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(data)
 
@@ -206,10 +226,50 @@ class Handler(BaseHTTPRequestHandler):
             s = self.segs()
             port = self.server.server_port
             if s == ["x-nmos"]:
-                return self.send_json(200, ["node/"] if port == NODE_PORT else ["connection/", "channelmapping/"])
+                listing = {NODE_PORT: ["node/"], QUERY_PORT: ["query/"]}.get(port, ["connection/", "channelmapping/"])
+                return self.send_json(200, listing)
             if port == NODE_PORT:
                 return self.node_get(s[1:])
+            if port == QUERY_PORT:
+                return self.query_get(s[1:])
             return self.ctrl_get(s[1:])
+
+    def query_get(self, s):
+        """IS-04 Query API with paging (paging.since / until / limit)."""
+        if s == ["query"]:
+            return self.send_json(200, ["v1.3/"])
+        if s[:2] != ["query", "v1.3"]:
+            return self.error(404, "not found")
+        colls = {"nodes": [node], **{k: v for k, v in IS04.items() if k != "self"}, "subscriptions": []}
+        r = s[2:]
+        if not r:
+            return self.send_json(200, [k + "/" for k in colls])
+        if r[0] not in colls:
+            return self.error(404, "not found")
+        items = colls[r[0]]
+        if len(r) == 2:
+            for o in items:
+                if o["id"] == r[1]:
+                    return self.send_json(200, o)
+            return self.error(404, "resource not found")
+        # Resource k has the (fake) update timestamp "k+1:0".
+        from urllib.parse import parse_qs, urlsplit
+        q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+        limit = min(int(q.get("paging.limit", 10)), 100)
+        ts = lambda v: int(v.split(":")[0])
+        if "paging.since" in q:
+            since = ts(q["paging.since"])
+            page = items[since:since + limit]
+            until = since + len(page)
+        else:
+            until = min(ts(q["paging.until"]), len(items)) if "paging.until" in q else len(items)
+            since = max(0, until - limit)
+            page = items[since:until]
+        base = f"http://{HOST}:{QUERY_PORT}/x-nmos/query/v1.3/{r[0]}/"
+        link = (f'<{base}?paging.since={until}:0&paging.limit={limit}>; rel="next", '
+                f'<{base}?paging.until={since}:0&paging.limit={limit}>; rel="prev"')
+        return self.send_json(200, page, [("X-Paging-Limit", str(limit)), ("X-Paging-Since", f"{since}:0"),
+                                          ("X-Paging-Until", f"{until}:0"), ("Link", link)])
 
     def node_get(self, s):
         if s == ["node"]:
@@ -326,7 +386,7 @@ class Handler(BaseHTTPRequestHandler):
                 e["active"] = copy.deepcopy(e["staged"])
                 e["active"]["activation"] = {"mode": "activate_immediate", "requested_time": None,
                                              "activation_time": tai_now()}
-                res = sender if kind == "senders" else receiver
+                res = IS04_BY_ID[rid]
                 res["subscription"]["active"] = bool(e["active"]["master_enable"])
                 if kind == "receivers":
                     res["subscription"]["sender_id"] = e["active"]["sender_id"]
@@ -378,10 +438,11 @@ class Server(ThreadingHTTPServer):
 
 
 def main():
-    servers = [Server((HOST, p), Handler) for p in (NODE_PORT, CTRL_PORT)]
+    servers = [Server((HOST, p), Handler) for p in (NODE_PORT, CTRL_PORT, QUERY_PORT)]
     for s in servers[1:]:
         threading.Thread(target=s.serve_forever, daemon=True).start()
-    print(f"Mock NMOS node: http://{HOST}:{NODE_PORT}/x-nmos/  (controls on :{CTRL_PORT})")
+    print(f"Mock NMOS node: http://{HOST}:{NODE_PORT}/x-nmos/  (controls on :{CTRL_PORT}, "
+          f"query API on :{QUERY_PORT}, {1 + SCALE} senders / receivers)")
     servers[0].serve_forever()
 
 

@@ -3,7 +3,9 @@
 use eframe::egui::{self, RichText};
 use serde_json::Value;
 
-use crate::app::{Action, App};
+use std::sync::Arc;
+
+use crate::app::{Action, App, RowsKey};
 use crate::http::Method;
 use crate::nmos::{Api, ResKind, ResourceIndex, Role, natural_cmp, short_id};
 use crate::tree::{LoadState, SortFn, Tree, TreeNode};
@@ -32,7 +34,7 @@ pub fn display_name(n: &TreeNode, index: &ResourceIndex) -> (String, Option<Stri
         Role::Is04Resource(ResKind::Node, id) if id.is_empty() => {
             let label = n
                 .data
-                .as_ref()
+                .as_deref()
                 .and_then(crate::nmos::label_of)
                 .map(str::to_owned);
             ("self".into(), label)
@@ -40,7 +42,7 @@ pub fn display_name(n: &TreeNode, index: &ResourceIndex) -> (String, Option<Stri
         Role::Is04Resource(_, id) | Role::Is05Endpoint(_, id) => {
             let label = n
                 .data
-                .as_ref()
+                .as_deref()
                 .and_then(crate::nmos::label_of)
                 .or_else(|| index.label(id));
             match label {
@@ -56,8 +58,8 @@ pub fn display_name(n: &TreeNode, index: &ResourceIndex) -> (String, Option<Stri
 /// Connection state indicator for senders / receivers, from IS-04 data.
 fn active_state(n: &TreeNode, index: &ResourceIndex) -> Option<bool> {
     let data = match &n.role {
-        Role::Is04Resource(ResKind::Sender | ResKind::Receiver, _) => n.data.as_ref(),
-        Role::Is05Endpoint(_, id) => index.get(id).map(|e| &e.data),
+        Role::Is04Resource(ResKind::Sender | ResKind::Receiver, _) => n.data.as_deref(),
+        Role::Is05Endpoint(_, id) => index.get(id).map(|e| &*e.data),
         _ => None,
     }?;
     data.get("subscription")?
@@ -80,6 +82,69 @@ pub fn sort_by_name(tree: &Tree, index: &ResourceIndex, ids: &mut [usize]) {
 }
 
 impl App {
+    /// Visible rows, rebuilt only when the tree, the index, the sort mode
+    /// or the filter changed (not every frame: with 100 000 nodes sorting
+    /// and filtering take far longer than a frame).
+    fn tree_rows(&mut self, filter: &str) -> Arc<Vec<(usize, usize)>> {
+        let key = RowsKey {
+            tree_gen: self.tree.generation,
+            index_gen: self.index.generation,
+            sort: self.settings.sort_alpha,
+            filter: filter.to_owned(),
+        };
+        if let Some((k, rows)) = &self.caches.rows
+            && *k == key
+        {
+            return Arc::clone(rows);
+        }
+        let (tree, index) = (&self.tree, &self.index);
+        let sort = |ids: &mut [usize]| sort_by_name(tree, index, ids);
+        let sort: Option<SortFn<'_>> = self.settings.sort_alpha.then_some(&sort);
+        let rows: Vec<(usize, usize)> = if filter.is_empty() {
+            tree.visible_rows(sort)
+        } else {
+            let mut hits: Vec<usize> = tree
+                .live()
+                .filter(|(_, n)| {
+                    let (name, extra) = display_name(n, index);
+                    name.to_lowercase().contains(filter)
+                        || extra.is_some_and(|e| e.to_lowercase().contains(filter))
+                        || n.url.to_lowercase().contains(filter)
+                })
+                .map(|(i, _)| i)
+                .collect();
+            if let Some(sort) = sort {
+                sort(&mut hits);
+            }
+            hits.into_iter().map(|i| (i, 0)).collect()
+        };
+        let rows = Arc::new(rows);
+        self.caches.rows = Some((key, Arc::clone(&rows)));
+        rows
+    }
+
+    /// Children of `node`, sorted if enabled (cached).
+    pub fn ordered_children(&mut self, node: usize) -> Arc<Vec<usize>> {
+        let key = (
+            node,
+            self.tree.generation,
+            self.index.generation,
+            self.settings.sort_alpha,
+        );
+        if let Some((k, v)) = &self.caches.children
+            && *k == key
+        {
+            return Arc::clone(v);
+        }
+        let mut children = self.tree.nodes[node].children.clone();
+        if self.settings.sort_alpha {
+            sort_by_name(&self.tree, &self.index, &mut children);
+        }
+        let v = Arc::new(children);
+        self.caches.children = Some((key, Arc::clone(&v)));
+        v
+    }
+
     pub fn tree_ui(&mut self, ui: &mut egui::Ui) {
         let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
         ui.allocate_ui_with_layout(
@@ -110,28 +175,7 @@ impl App {
         }
 
         let filter = self.tree_filter.trim().to_lowercase();
-        let (tree, index) = (&self.tree, &self.index);
-        let sort = |ids: &mut [usize]| sort_by_name(tree, index, ids);
-        let sort: Option<SortFn<'_>> = self.settings.sort_alpha.then_some(&sort);
-        let rows: Vec<(usize, usize)> = if filter.is_empty() {
-            self.tree.visible_rows(sort)
-        } else {
-            let mut hits: Vec<usize> = self
-                .tree
-                .live()
-                .filter(|(_, n)| {
-                    let (name, extra) = display_name(n, &self.index);
-                    name.to_lowercase().contains(&filter)
-                        || extra.is_some_and(|e| e.to_lowercase().contains(&filter))
-                        || n.url.to_lowercase().contains(&filter)
-                })
-                .map(|(i, _)| i)
-                .collect();
-            if let Some(sort) = sort {
-                sort(&mut hits);
-            }
-            hits.into_iter().map(|i| (i, 0)).collect()
-        };
+        let rows = self.tree_rows(&filter);
 
         let row_height = ui.spacing().interact_size.y;
         let tree = &self.tree;

@@ -93,6 +93,18 @@ impl ResKind {
             ResKind::Subscription => "Subscription",
         }
     }
+
+    pub fn plural(self) -> &'static str {
+        match self {
+            ResKind::Node => "nodes",
+            ResKind::Device => "devices",
+            ResKind::Source => "sources",
+            ResKind::Flow => "flows",
+            ResKind::Sender => "senders",
+            ResKind::Receiver => "receivers",
+            ResKind::Subscription => "subscriptions",
+        }
+    }
 }
 
 /// An URL split into its NMOS components:
@@ -329,7 +341,7 @@ pub fn urn_tail(s: &str) -> &str {
 #[derive(Clone, Debug)]
 pub struct IndexEntry {
     pub kind: ResKind,
-    pub data: Value,
+    pub data: std::sync::Arc<Value>,
     /// Tree node showing this resource.
     pub node: usize,
 }
@@ -344,19 +356,23 @@ impl IndexEntry {
 #[derive(Default)]
 pub struct ResourceIndex {
     pub entries: HashMap<String, IndexEntry>,
+    /// Bumped whenever labels may have changed.
+    pub generation: u64,
 }
 
 impl ResourceIndex {
-    pub fn insert(&mut self, kind: ResKind, data: &Value, node: usize) {
-        if let Some(id) = str_field(data, "id") {
-            self.entries.insert(
-                id.to_owned(),
-                IndexEntry {
-                    kind,
-                    data: data.clone(),
-                    node,
-                },
-            );
+    pub fn insert(&mut self, kind: ResKind, data: std::sync::Arc<Value>, node: usize) {
+        if let Some(id) = str_field(&data, "id") {
+            let unchanged = self
+                .entries
+                .get(id)
+                .is_some_and(|e| e.node == node && std::sync::Arc::ptr_eq(&e.data, &data));
+            if unchanged {
+                return;
+            }
+            self.entries
+                .insert(id.to_owned(), IndexEntry { kind, data, node });
+            self.generation = self.generation.wrapping_add(1);
         }
     }
 
@@ -386,7 +402,11 @@ impl ResourceIndex {
     }
 
     pub fn remove_nodes(&mut self, removed: impl Fn(usize) -> bool) {
+        let before = self.entries.len();
         self.entries.retain(|_, e| !removed(e.node));
+        if self.entries.len() != before {
+            self.generation = self.generation.wrapping_add(1);
+        }
     }
 }
 

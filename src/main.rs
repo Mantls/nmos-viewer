@@ -33,7 +33,7 @@ fn main() -> eframe::Result {
         "nmos-viewer",
         options,
         Box::new(|cc| {
-            let mut app = app::App::new(cc);
+            let mut app = app::App::new(cc)?;
             // Allow `nmos-viewer <url>...` on the command line.
             for arg in std::env::args().skip(1) {
                 app.connect(&arg, None);
